@@ -1,5 +1,13 @@
 "use strict";
 (() => {
+  // Info.json
+  var version = "0.10.0";
+
+  // src/network/libraryMetadata.ts
+  function libraryHeaders() {
+    return { "X-Linegloss-Client": "plugin", "X-Linegloss-Version": version };
+  }
+
   // ../../../shared/prompts/legacy.ts
   var PROMPT_TEMPLATES = [
     {
@@ -103,8 +111,8 @@
   }));
   var PROMPT_REVISIONS = BUILTIN_PROMPTS;
   var builtinKey = (p) => `${p.slug}@${p.version}`;
-  function findBuiltin(slug, version) {
-    const p = PROMPT_REVISIONS.find((t) => t.slug === slug && t.version === version);
+  function findBuiltin(slug, version2) {
+    const p = PROMPT_REVISIONS.find((t) => t.slug === slug && t.version === version2);
     if (!p) throw new PromptValidationError("This prompt version is not supported. Update Linegloss.");
     return p;
   }
@@ -132,8 +140,8 @@
   }
 
   // ../../../shared/prompts/compile.ts
-  function validateGuidance(text, preset) {
-    const guidance = boundedText(text, "Content guidance", GUIDANCE_LIMIT, true);
+  function validateGuidance(text2, preset) {
+    const guidance = boundedText(text2, "Content guidance", GUIDANCE_LIMIT, true);
     const allowed = /* @__PURE__ */ new Set(["preferredLanguage", ...preset.placeholders.map((p) => p.key)]);
     const remainder = guidance.replace(/\{\{([A-Za-z][A-Za-z0-9]*)\}\}/g, (token, key, offset) => {
       if (!allowed.has(key)) throw new PromptValidationError(`Unknown variable ${token} at character ${offset + 1}.`);
@@ -565,7 +573,7 @@
         response = await withTimeout(
           this.http.get(
             `${backendApiUrl}/api/auth/me`,
-            { headers: { Authorization: `Bearer ${token}` }, params: {}, data: {} },
+            { headers: { ...libraryHeaders(), Authorization: `Bearer ${token}` }, params: {}, data: {} },
             readString(this.preferences.get("socks5ProxyUrl")),
             timeoutSeconds
           ),
@@ -787,22 +795,22 @@ ${STATUS_MARKER}`;
     if (markerIndex < 0) {
       throw new Error("HTTP request returned an unreadable response.");
     }
-    const text = stdout.slice(0, markerIndex);
+    const text2 = stdout.slice(0, markerIndex);
     const rawStatus = stdout.slice(markerIndex + marker.length).trim();
     const statusCode = Number(rawStatus);
     if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) {
       throw new Error("HTTP request returned an invalid HTTP status.");
     }
     let data = null;
-    if (text) {
+    if (text2) {
       try {
-        data = JSON.parse(text);
+        data = JSON.parse(text2);
       } catch (_error) {
         data = null;
       }
     }
     return {
-      text,
+      text: text2,
       data,
       statusCode,
       reason: httpReason(statusCode)
@@ -874,7 +882,7 @@ ${STATUS_MARKER}`;
         const proxyUrl = readString2(this.preferences.get("socks5ProxyUrl"));
         const timeoutSeconds = readTimeout(this.preferences.get("timeoutSeconds"));
         const cached = parseRemotePreferenceBundle(this.preferences.get(BUNDLE_KEY));
-        const headers = { Authorization: `Bearer ${token}` };
+        const headers = { ...libraryHeaders(), Authorization: `Bearer ${token}` };
         if (cached == null ? void 0 : cached.version) headers["If-None-Match"] = cached.version;
         const response = await withTimeout(
           this.http.get(`${backendApiUrl}/api/preferences?schemaVersion=2`, { headers, params: {}, data: {} }, proxyUrl, timeoutSeconds),
@@ -943,6 +951,12 @@ ${STATUS_MARKER}`;
     return Number.isFinite(numeric) ? Math.min(180, Math.max(5, numeric)) : 45;
   }
 
+  // src/network/supportId.ts
+  function withSupportId(message, body) {
+    const id = isRecord2(body.error) ? body.error.requestId : null;
+    return typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? `${message} (Request: ${id})` : message;
+  }
+
   // src/network/binaryUpload.ts
   var STATUS_MARKER2 = "__IINA_AUDIO_STATUS__:";
   var BinaryUploadClient = class {
@@ -975,35 +989,40 @@ ${STATUS_MARKER}`;
 ${STATUS_MARKER2}`;
     const markerIndex = stdout.lastIndexOf(marker);
     if (markerIndex < 0) throw new Error("Audio upload returned an unreadable response.");
-    const text = stdout.slice(0, markerIndex);
+    const text2 = stdout.slice(0, markerIndex);
     const statusCode = Number(stdout.slice(markerIndex + marker.length).trim());
     if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) {
       throw new Error("Audio upload returned an invalid HTTP status.");
     }
     let data = null;
-    if (text) {
+    if (text2) {
       try {
-        data = JSON.parse(text);
+        data = JSON.parse(text2);
       } catch (_error) {
         data = null;
       }
     }
-    return { statusCode, text, data };
+    return { statusCode, text: text2, data };
   }
 
   // src/sync/contracts.ts
   function parseCloudSaveManifest(value) {
-    if (!isRecord3(value) || value.schemaVersion !== 1 || !isRecord3(value.explanation)) return null;
-    if (!isSafeId(value.jobId) || typeof value.createdAt !== "string" || !isHttpUrl(value.backendApiUrl) || !isSafeId(value.accountUserId) || value.step !== "pending-explanation" && value.step !== "pending-audio" && value.step !== "failed" || typeof value.explanationId !== "string" || value.explanationId.length > 80 || !isNonNegativeInteger(value.attempts) || typeof value.nextAttemptAt !== "number" || !Number.isFinite(value.nextAttemptAt) || typeof value.lastError !== "string" || value.lastError.length > 500) return null;
+    if (!isRecord3(value) || value.schemaVersion !== 1 || !isRecord3(value.explanation))
+      return null;
+    if (!isSafeId(value.jobId) || typeof value.createdAt !== "string" || !isHttpUrl(value.backendApiUrl) || !isSafeId(value.accountUserId) || value.step !== "pending-explanation" && value.step !== "pending-audio" && value.step !== "failed" || typeof value.explanationId !== "string" || value.explanationId.length > 80 || !isNonNegativeInteger(value.attempts) || typeof value.nextAttemptAt !== "number" || !Number.isFinite(value.nextAttemptAt) || typeof value.lastError !== "string" || value.lastError.length > 500)
+      return null;
     const explanation = value.explanation;
-    if (!isBoundedString(explanation.subtitle, 1e4) || !isBoundedString(explanation.explanation, 5e4) || explanation.timestamp !== null && (typeof explanation.timestamp !== "number" || !Number.isFinite(explanation.timestamp) || explanation.timestamp < 0) || typeof explanation.mediaTitle !== "string" || explanation.mediaTitle.length > 512 || explanation.promptTemplateSlug !== null && !isBoundedString(explanation.promptTemplateSlug, 80) || explanation.promptTemplateVersion !== null && !isPositiveInteger(explanation.promptTemplateVersion) || !isBoundedString(explanation.responseContract, 80)) return null;
+    if (!isBoundedString(explanation.subtitle, 1e4) || !isBoundedString(explanation.explanation, 5e4) || explanation.timestamp !== null && (typeof explanation.timestamp !== "number" || !Number.isFinite(explanation.timestamp) || explanation.timestamp < 0) || typeof explanation.mediaTitle !== "string" || explanation.mediaTitle.length > 512 || explanation.promptTemplateSlug !== null && !isBoundedString(explanation.promptTemplateSlug, 80) || explanation.promptTemplateVersion !== null && !isPositiveInteger(explanation.promptTemplateVersion) || !isBoundedString(explanation.responseContract, 80))
+      return null;
     let prompt;
     try {
-      if (explanation.prompt !== void 0) prompt = readProvenance(explanation.prompt);
+      if (explanation.prompt !== void 0)
+        prompt = readProvenance(explanation.prompt);
     } catch (e) {
       return null;
     }
-    if (prompt ? prompt.slug !== explanation.promptTemplateSlug || prompt.version !== explanation.promptTemplateVersion || prompt.responseContract !== explanation.responseContract : !explanation.promptTemplateSlug || !explanation.promptTemplateVersion) return null;
+    if (prompt ? prompt.slug !== explanation.promptTemplateSlug || prompt.version !== explanation.promptTemplateVersion || prompt.responseContract !== explanation.responseContract : !explanation.promptTemplateSlug || !explanation.promptTemplateVersion)
+      return null;
     const audio = readAudio(value.audio);
     if (value.audio !== null && !audio) return null;
     return {
@@ -1033,17 +1052,23 @@ ${STATUS_MARKER2}`;
   function serializeCloudSaveQueueStatus(status) {
     return encodePreferenceJson(status);
   }
+  function serializeCloudSaveQueueCommand(command) {
+    return encodePreferenceJson(command);
+  }
   function parseCloudSaveQueueCommand(value) {
     const parsed = decodePreferenceJson(value);
     if (!isRecord3(parsed) || !isSafeId(parsed.id)) return null;
-    if (parsed.type !== "retry" && parsed.type !== "discard-failed") return null;
-    if (typeof parsed.issuedAt !== "number" || !Number.isFinite(parsed.issuedAt)) return null;
+    if (parsed.type !== "retry" && parsed.type !== "retry-paused" && parsed.type !== "discard-failed")
+      return null;
+    if (typeof parsed.issuedAt !== "number" || !Number.isFinite(parsed.issuedAt))
+      return null;
     return { id: parsed.id, type: parsed.type, issuedAt: parsed.issuedAt };
   }
   function readAudio(value) {
     if (value === null) return null;
     if (!isRecord3(value)) return null;
-    if (value.fileName !== "audio.m4a" || value.contentType !== "audio/mp4" || !isPositiveInteger(value.byteSize) || value.byteSize > 1024 * 1024 || !isNonNegativeInteger(value.startMs) || !isPositiveInteger(value.endMs) || !isPositiveInteger(value.durationMs) || value.endMs <= value.startMs || value.durationMs !== value.endMs - value.startMs || value.durationMs > 3e4 || typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256)) return null;
+    if (value.fileName !== "audio.m4a" || value.contentType !== "audio/mp4" || !isPositiveInteger(value.byteSize) || value.byteSize > 1024 * 1024 || !isNonNegativeInteger(value.startMs) || !isPositiveInteger(value.endMs) || !isPositiveInteger(value.durationMs) || value.endMs <= value.startMs || value.durationMs !== value.endMs - value.startMs || value.durationMs > 3e4 || typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256))
+      return null;
     return {
       fileName: "audio.m4a",
       contentType: "audio/mp4",
@@ -1113,7 +1138,10 @@ ${STATUS_MARKER2}`;
     }
     start() {
       try {
-        this.api.global.onMessage(CLOUD_SAVE_WAKE_MESSAGE, () => void this.pollOnce());
+        this.api.global.onMessage(
+          CLOUD_SAVE_WAKE_MESSAGE,
+          () => void this.pollOnce()
+        );
       } catch (_error) {
       }
       void this.pollOnce().finally(() => this.scheduleNextPoll());
@@ -1130,11 +1158,17 @@ ${STATUS_MARKER2}`;
         let backendApiUrl = "";
         let proxyUrl = "";
         let timeoutSeconds = 45;
-        const accountUserId = readString3(this.api.preferences.get("accountUserId"));
+        const accountUserId = readString3(
+          this.api.preferences.get("accountUserId")
+        );
         if (token) {
-          backendApiUrl = validateBackendUrl(readString3(this.api.preferences.get("backendApiUrl")));
+          backendApiUrl = validateBackendUrl(
+            readString3(this.api.preferences.get("backendApiUrl"))
+          );
           proxyUrl = readString3(this.api.preferences.get("socks5ProxyUrl"));
-          timeoutSeconds = readTimeout2(this.api.preferences.get("timeoutSeconds"));
+          timeoutSeconds = readTimeout2(
+            this.api.preferences.get("timeoutSeconds")
+          );
         }
         let jobs = this.readJobs();
         if (token && tokenChanged) {
@@ -1148,24 +1182,44 @@ ${STATUS_MARKER2}`;
           jobs = this.readJobs();
         }
         if (jobs.length === 0) {
-          this.writeStatus({ state: "idle", pendingCount: 0, failedCount: 0, message: "Nothing is waiting to sync.", updatedAt: this.now() });
+          this.writeStatus({
+            state: "idle",
+            pendingCount: 0,
+            failedCount: 0,
+            message: "Nothing is waiting to sync.",
+            updatedAt: this.now()
+          });
           return;
         }
         if (!token) {
-          this.writeQueueSummary(jobs, "waiting", "Connect your library to sync saves waiting on this Mac.");
+          this.writeQueueSummary(
+            jobs,
+            "waiting",
+            "Connect your library to sync saves waiting on this Mac."
+          );
           return;
         }
         if (!accountUserId) {
-          this.writeQueueSummary(jobs, "waiting", "Waiting for Linegloss to confirm your plugin token.");
+          this.writeQueueSummary(
+            jobs,
+            "waiting",
+            "Waiting for Linegloss to confirm your plugin token."
+          );
           return;
         }
-        const candidateJob = jobs.find(({ manifest }) => manifest !== null && manifest.step !== "failed" && manifest.nextAttemptAt <= this.now() && manifest.backendApiUrl === backendApiUrl && manifest.accountUserId === accountUserId);
+        const candidateJob = jobs.find(
+          ({ manifest }) => manifest !== null && manifest.step !== "failed" && manifest.nextAttemptAt <= this.now() && manifest.backendApiUrl === backendApiUrl && manifest.accountUserId === accountUserId
+        );
         if (!(candidateJob == null ? void 0 : candidateJob.manifest)) {
-          const failed = jobs.filter((job) => {
-            var _a;
-            return ((_a = job.manifest) == null ? void 0 : _a.step) === "failed" || !job.manifest;
-          }).length;
-          const mismatch = jobs.some(({ manifest }) => manifest && (manifest.backendApiUrl !== backendApiUrl || manifest.accountUserId !== accountUserId));
+          const failed = jobs.filter(
+            (job) => {
+              var _a;
+              return ((_a = job.manifest) == null ? void 0 : _a.step) === "failed" || !job.manifest;
+            }
+          ).length;
+          const mismatch = jobs.some(
+            ({ manifest }) => manifest && (manifest.backendApiUrl !== backendApiUrl || manifest.accountUserId !== accountUserId)
+          );
           this.writeQueueSummary(
             jobs,
             failed > 0 ? "error" : "waiting",
@@ -1173,7 +1227,10 @@ ${STATUS_MARKER2}`;
           );
           return;
         }
-        const candidate = { path: candidateJob.path, manifest: candidateJob.manifest };
+        const candidate = {
+          path: candidateJob.path,
+          manifest: candidateJob.manifest
+        };
         this.writeQueueSummary(jobs, "syncing", "Syncing\u2026");
         try {
           await this.processJob(candidate, token, proxyUrl, timeoutSeconds);
@@ -1183,10 +1240,12 @@ ${STATUS_MARKER2}`;
         const remaining = this.readJobs();
         this.writeQueueSummary(
           remaining,
-          remaining.some((job) => {
-            var _a;
-            return ((_a = job.manifest) == null ? void 0 : _a.step) === "failed" || !job.manifest;
-          }) ? "error" : "waiting",
+          remaining.some(
+            (job) => {
+              var _a;
+              return ((_a = job.manifest) == null ? void 0 : _a.step) === "failed" || !job.manifest;
+            }
+          ) ? "error" : "waiting",
           remaining.length ? "Saves are waiting to sync." : "Everything is in your library."
         );
       } catch (error) {
@@ -1197,16 +1256,20 @@ ${STATUS_MARKER2}`;
       }
     }
     scheduleNextPoll() {
-      this.schedule(() => void this.pollOnce().finally(() => this.scheduleNextPoll()), POLL_INTERVAL_MS3);
+      this.schedule(
+        () => void this.pollOnce().finally(() => this.scheduleNextPoll()),
+        POLL_INTERVAL_MS3
+      );
     }
     async processJob(job, token, proxyUrl, timeoutSeconds) {
-      var _a, _b, _c;
+      var _a, _b, _c, _d, _e;
       const manifest = job.manifest;
       if (manifest.step === "pending-explanation") {
         const response = await this.http.post(
           `${manifest.backendApiUrl}/api/explanations`,
           {
             headers: {
+              ...libraryHeaders(),
               Authorization: `Bearer ${token}`,
               "Content-Type": "application/json",
               "Idempotency-Key": manifest.jobId
@@ -1219,15 +1282,25 @@ ${STATUS_MARKER2}`;
         );
         const body = parseApiBody(response);
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw new SyncHttpError(response.statusCode, ((_a = body.error) == null ? void 0 : _a.message) || `Explanation sync failed (${response.statusCode}).`);
+          throw new SyncHttpError(
+            response.statusCode,
+            withSupportId(((_a = body.error) == null ? void 0 : _a.message) || `Explanation sync failed (${response.statusCode}).`, readBodyRecord(response.data, response.text)),
+            (_c = (_b = body.error) == null ? void 0 : _b.code) != null ? _c : ""
+          );
         }
-        const explanationId = (_c = (_b = body.data) == null ? void 0 : _b.item) == null ? void 0 : _c.id;
-        if (!explanationId) throw new Error("Linegloss returned an unexpected response.");
+        const explanationId = (_e = (_d = body.data) == null ? void 0 : _d.item) == null ? void 0 : _e.id;
+        if (!explanationId)
+          throw new Error("Linegloss returned an unexpected response.");
         manifest.explanationId = explanationId;
         manifest.attempts = 0;
         manifest.nextAttemptAt = 0;
         manifest.lastError = "";
         if (!manifest.audio) {
+          this.api.preferences.set(
+            "subscriptionUsageCommand",
+            String(this.now())
+          );
+          this.api.preferences.sync();
           this.api.file.trash(job.path);
           return;
         }
@@ -1242,6 +1315,7 @@ ${STATUS_MARKER2}`;
           proxyUrl,
           timeoutSeconds,
           headers: {
+            ...libraryHeaders(),
             Authorization: `Bearer ${token}`,
             "Content-Type": audio.contentType,
             "Content-Length": String(audio.byteSize),
@@ -1253,23 +1327,39 @@ ${STATUS_MARKER2}`;
         });
         const body = readBodyRecord(response.data, response.text);
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw new SyncHttpError(response.statusCode, readApiErrorMessage(body) || `Audio sync failed (${response.statusCode}).`);
+          throw new SyncHttpError(
+            response.statusCode,
+            withSupportId(readApiErrorMessage(body) || `Audio sync failed (${response.statusCode}).`, body),
+            isRecord4(body.error) ? readString3(body.error.code) : ""
+          );
         }
         this.api.file.trash(job.path);
       }
+      this.api.preferences.set("subscriptionUsageCommand", String(this.now()));
+      this.api.preferences.sync();
     }
     async recordFailure(job, error) {
       const manifest = job.manifest;
+      const quota = error instanceof SyncHttpError && [
+        "storage_limit_reached",
+        "audio_storage_limit_reached",
+        "subscription_required"
+      ].includes(error.code);
       const permanent = error instanceof SyncHttpError && [400, 409, 413, 415, 422].includes(error.statusCode);
       manifest.attempts += 1;
       manifest.lastError = errorMessage(error).slice(0, 500);
       if (error instanceof SyncHttpError && error.statusCode === 401) {
         manifest.nextAttemptAt = Number.MAX_SAFE_INTEGER;
+      } else if (quota) {
+        manifest.nextAttemptAt = Number.MAX_SAFE_INTEGER;
       } else if (permanent) {
         manifest.step = "failed";
         manifest.nextAttemptAt = 0;
       } else {
-        const baseDelay = Math.min(60 * 6e4, 5e3 * 2 ** Math.min(manifest.attempts - 1, 9));
+        const baseDelay = Math.min(
+          60 * 6e4,
+          5e3 * 2 ** Math.min(manifest.attempts - 1, 9)
+        );
         manifest.nextAttemptAt = this.now() + baseDelay + Math.floor(Math.random() * Math.min(5e3, baseDelay / 4));
       }
       await this.writeManifest(job.path, manifest);
@@ -1284,13 +1374,16 @@ ${STATUS_MARKER2}`;
       const jobs = this.readJobs();
       if (command.type === "discard-failed") {
         for (const job of jobs) {
-          if (!job.manifest || job.manifest.step === "failed") this.api.file.trash(job.path);
+          if (!job.manifest || job.manifest.step === "failed")
+            this.api.file.trash(job.path);
         }
         return;
       }
       for (const job of jobs) {
         const manifest = job.manifest;
         if (!manifest) continue;
+        if (command.type === "retry-paused" && (manifest.step === "failed" || manifest.nextAttemptAt !== Number.MAX_SAFE_INTEGER))
+          continue;
         if (manifest.step === "failed") {
           manifest.step = manifest.explanationId && manifest.audio ? "pending-audio" : "pending-explanation";
         }
@@ -1314,28 +1407,49 @@ ${STATUS_MARKER2}`;
     async writeManifest(path, manifest) {
       const temporaryPath = `${path}/manifest.next.json`;
       const manifestPath = `${path}/manifest.json`;
-      this.api.file.write(temporaryPath, `${JSON.stringify(manifest, null, 2)}
-`);
+      this.api.file.write(
+        temporaryPath,
+        `${JSON.stringify(manifest, null, 2)}
+`
+      );
       const result = await this.api.utils.exec("/bin/mv", [
         this.api.utils.resolvePath(temporaryPath),
         this.api.utils.resolvePath(manifestPath)
       ]);
-      if (result.status !== 0) throw new Error("Linegloss couldn't update a waiting save on this Mac.");
+      if (result.status !== 0)
+        throw new Error("Linegloss couldn't update a waiting save on this Mac.");
     }
     async ensureOutboxDirectory() {
       if (this.api.file.exists(CLOUD_SAVE_OUTBOX_PATH)) return;
-      const result = await this.api.utils.exec("/bin/mkdir", ["-p", this.api.utils.resolvePath(CLOUD_SAVE_OUTBOX_PATH)]);
-      if (result.status !== 0) throw new Error("Linegloss couldn't open its save folder on this Mac.");
+      const result = await this.api.utils.exec("/bin/mkdir", [
+        "-p",
+        this.api.utils.resolvePath(CLOUD_SAVE_OUTBOX_PATH)
+      ]);
+      if (result.status !== 0)
+        throw new Error("Linegloss couldn't open its save folder on this Mac.");
     }
     writeQueueSummary(jobs, state, message) {
-      var _a, _b;
-      const failedCount = jobs.filter((job) => !job.manifest || job.manifest.step === "failed").length;
+      var _a, _b, _c, _d;
+      const failedCount = jobs.filter(
+        (job) => !job.manifest || job.manifest.step === "failed"
+      ).length;
       const invalidCount = jobs.filter((job) => !job.manifest).length;
-      const firstFailure = (_b = (_a = jobs.find((job) => {
-        var _a2;
-        return ((_a2 = job.manifest) == null ? void 0 : _a2.step) === "failed" && job.manifest.lastError;
-      })) == null ? void 0 : _a.manifest) == null ? void 0 : _b.lastError;
-      const safeMessage = state === "error" ? invalidCount > 0 ? `${invalidCount} waiting ${invalidCount === 1 ? "save couldn't" : "saves couldn't"} be read. The files were kept.` : firstFailure ? `${failedCount} ${failedCount === 1 ? "save needs" : "saves need"} attention: ${firstFailure}` : message : message;
+      const firstFailure = (_b = (_a = jobs.find(
+        (job) => {
+          var _a2;
+          return ((_a2 = job.manifest) == null ? void 0 : _a2.step) === "failed" && job.manifest.lastError;
+        }
+      )) == null ? void 0 : _a.manifest) == null ? void 0 : _b.lastError;
+      const paused = (_d = (_c = jobs.find(
+        (job) => {
+          var _a2;
+          return ((_a2 = job.manifest) == null ? void 0 : _a2.nextAttemptAt) === Number.MAX_SAFE_INTEGER && job.manifest.lastError;
+        }
+      )) == null ? void 0 : _c.manifest) == null ? void 0 : _d.lastError;
+      const safeMessage = paused && state !== "syncing" ? `Save kept on this Mac: ${paused} Free space or change your plan, then choose Retry now.`.slice(
+        0,
+        500
+      ) : state === "error" ? invalidCount > 0 ? `${invalidCount} waiting ${invalidCount === 1 ? "save couldn't" : "saves couldn't"} be read. The files were kept.` : firstFailure ? `${failedCount} ${failedCount === 1 ? "save needs" : "saves need"} attention: ${firstFailure}` : message : message;
       this.writeStatus({
         state: jobs.length === 0 ? "idle" : state,
         pendingCount: jobs.length - failedCount,
@@ -1353,9 +1467,10 @@ ${STATUS_MARKER2}`;
     }
   };
   var SyncHttpError = class extends Error {
-    constructor(statusCode, message) {
+    constructor(statusCode, message, code = "") {
       super(message);
       this.statusCode = statusCode;
+      this.code = code;
     }
   };
   function parseApiBody(response) {
@@ -1365,13 +1480,13 @@ ${STATUS_MARKER2}`;
     const error = isRecord4(body.error) ? body.error : null;
     return {
       ...item ? { data: { item: { id: readString3(item.id) || void 0 } } } : {},
-      ...error ? { error: { message: readString3(error.message) || void 0 } } : {}
+      ...error ? { error: { message: readString3(error.message) || void 0, code: readString3(error.code) || void 0 } } : {}
     };
   }
-  function readBodyRecord(data, text) {
+  function readBodyRecord(data, text2) {
     if (isRecord4(data)) return data;
     try {
-      const parsed = text ? JSON.parse(text) : {};
+      const parsed = text2 ? JSON.parse(text2) : {};
       return isRecord4(parsed) ? parsed : {};
     } catch (_error) {
       return {};
@@ -1394,14 +1509,262 @@ ${STATUS_MARKER2}`;
     return error instanceof Error ? error.message : String(error);
   }
 
+  // ../../../shared/subscriptions/features.ts
+  var FEATURES = {
+    "library.sync": { kind: "boolean", label: "Lines and notes sync", unit: null },
+    "library.max_entries": { kind: "integer", label: "Saved lines", unit: "entries" },
+    "learning.sync": { kind: "boolean", label: "Learning-record sync", unit: null },
+    "appearance.custom_colors": { kind: "boolean", label: "Custom app colors", unit: null },
+    "ai.hosted.monthly_calls": { kind: "integer", label: "Monthly hosted AI", unit: "calls" },
+    "audio.max_clips": { kind: "integer", label: "Audio clips", unit: "clips" },
+    "audio.max_clip_bytes": { kind: "integer", label: "Maximum clip size", unit: "bytes" },
+    "audio.max_bytes": { kind: "integer", label: "Audio storage", unit: "bytes" }
+  };
+
+  // ../../../shared/subscriptions/catalog.ts
+  var MAX_CLIP_BYTES = 1024 * 1024;
+  function benefits(entries, learning, calls, customColors) {
+    return Object.freeze({
+      "library.sync": true,
+      "library.max_entries": entries,
+      "learning.sync": learning,
+      "appearance.custom_colors": customColors,
+      "ai.hosted.monthly_calls": calls,
+      "audio.max_clips": entries,
+      "audio.max_clip_bytes": MAX_CLIP_BYTES,
+      "audio.max_bytes": entries * MAX_CLIP_BYTES
+    });
+  }
+  var PLANS = Object.freeze([
+    Object.freeze({
+      ref: "free@1",
+      key: "free",
+      revision: 1,
+      displayName: "Free",
+      priority: 0,
+      grants: benefits(200, false, 100, false)
+    }),
+    Object.freeze({
+      ref: "plus@1",
+      key: "plus",
+      revision: 1,
+      displayName: "Plus",
+      priority: 10,
+      grants: benefits(1500, true, 100, true)
+    }),
+    Object.freeze({
+      ref: "pro@1",
+      key: "pro",
+      revision: 1,
+      displayName: "Pro",
+      priority: 20,
+      grants: benefits(1500, true, 1e3, true)
+    })
+  ]);
+  var PRODUCTS = Object.freeze([]);
+  function validateCatalog(plans, products) {
+    const refs = /* @__PURE__ */ new Set(), mappings = /* @__PURE__ */ new Set(), providerIds = /* @__PURE__ */ new Set();
+    for (const plan of plans) {
+      if (!plan.ref || refs.has(plan.ref) || !Number.isSafeInteger(plan.revision) || plan.revision < 1 || !Number.isSafeInteger(plan.priority))
+        throw new Error("Invalid subscription plan");
+      refs.add(plan.ref);
+      for (const [key, descriptor] of Object.entries(FEATURES)) {
+        const value = plan.grants[key];
+        if (descriptor.kind === "boolean" ? typeof value !== "boolean" : typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+          throw new Error("Invalid plan benefit");
+      }
+      if (plan.grants["audio.max_clips"] !== plan.grants["library.max_entries"] || plan.grants["audio.max_bytes"] !== Number(plan.grants["audio.max_clips"]) * MAX_CLIP_BYTES || plan.grants["audio.max_clip_bytes"] !== MAX_CLIP_BYTES)
+        throw new Error("Audio benefits must match saved entries");
+    }
+    if (!refs.has("free@1")) throw new Error("Missing free fallback");
+    for (const product of products) {
+      const identity = JSON.stringify([
+        product.environment,
+        product.store,
+        product.productId,
+        product.basePlanId
+      ]);
+      if (!refs.has(product.planRef) || product.planRef === "free@1" || !product.productId || mappings.has(identity))
+        throw new Error("Invalid product mapping");
+      if (product.providerProductId) {
+        const providerIdentity = JSON.stringify([
+          product.environment,
+          product.providerProductId
+        ]);
+        if (providerIds.has(providerIdentity))
+          throw new Error("Ambiguous provider product mapping");
+        providerIds.add(providerIdentity);
+      }
+      mappings.add(identity);
+    }
+  }
+  validateCatalog(PLANS, PRODUCTS);
+
+  // ../../../shared/subscriptions/read.ts
+  var object = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+  var integer = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  var text = (v) => typeof v === "string" && v.length <= 255;
+  var date = (v) => text(v) && Number.isFinite(Date.parse(v));
+  function assertState(v) {
+    if (!object(v) || v.schemaVersion !== 1 || !text(v.catalogVersion) || !date(v.serverTime) || !integer(v.accessVersion) || !["preview", "active"].includes(String(v.mode)) || typeof v.enforcementEnabled !== "boolean" || typeof v.purchasesEnabled !== "boolean" || !object(v.plan) || !object(v.grants) || !object(v.usage) || !object(v.billing))
+      throw new Error("Invalid subscription state");
+    if (!text(v.plan.key) || !text(v.plan.ref) || !text(v.plan.displayName) || !integer(v.plan.priority) || !integer(v.plan.revision) || !object(v.plan.grants))
+      throw new Error("Invalid subscription plan");
+    for (const grants of [v.grants, v.plan.grants]) {
+      if (Object.keys(grants).length > 100 || Object.values(grants).some((x) => typeof x !== "boolean" && !integer(x)))
+        throw new Error("Invalid subscription grants");
+    }
+    const { entries, audio, hosted, legacyHostedToday } = v.usage;
+    if (!object(entries) || !integer(entries.used) || !integer(entries.limit) || typeof entries.overLimit !== "boolean" || !object(audio) || !integer(audio.clips) || !integer(audio.clipLimit) || !integer(audio.bytes) || !integer(audio.byteLimit) || !object(hosted) || !integer(hosted.used) || !integer(hosted.reserved) || !integer(hosted.limit) || !integer(hosted.remaining) || !date(hosted.periodStart) || !date(hosted.resetsAt) || typeof hosted.meteringActive !== "boolean" || !object(legacyHostedToday) || !integer(legacyHostedToday.observed) || !integer(legacyHostedToday.limit) || !date(legacyHostedToday.resetsAt))
+      throw new Error("Invalid subscription usage");
+    const b = v.billing;
+    if (!text(b.status) || typeof b.verificationPending !== "boolean" || typeof b.paymentPending !== "boolean" || !Array.isArray(b.stores) || b.stores.length > 10 || b.stores.some((x) => !["app_store", "play_store"].includes(String(x))) || !Array.isArray(b.managementActions) || b.managementActions.length > 10)
+      throw new Error("Invalid subscription billing");
+    for (const d of [b.accessUntil, b.renewsAt, b.verifiedAt])
+      if (d !== null && !date(d)) throw new Error("Invalid subscription date");
+    for (const a of b.managementActions)
+      if (!object(a) || !["app_store", "play_store"].includes(String(a.store)) || ![
+        "https://apps.apple.com/account/subscriptions",
+        "https://play.google.com/store/account/subscriptions"
+      ].includes(String(a.url)))
+        throw new Error("Invalid store link");
+    if (b.pendingChange !== null && (!object(b.pendingChange) || !text(b.pendingChange.planRef) || !text(b.pendingChange.displayName) || b.pendingChange.effectiveAt !== null && !date(b.pendingChange.effectiveAt)))
+      throw new Error("Invalid pending plan");
+  }
+  function parseSubscriptionState(value) {
+    try {
+      assertState(value);
+      return value;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // src/preferences/usage.ts
+  var EMPTY_USAGE = {
+    state: null,
+    checkedAt: null,
+    stale: true,
+    message: "Connect your account to view usage."
+  };
+  function readUsage(value) {
+    const v = decodePreferenceJson(value);
+    if (!isRecord2(v) || typeof v.stale !== "boolean" || typeof v.message !== "string" || v.message.length > 500 || v.checkedAt !== null && (typeof v.checkedAt !== "number" || !Number.isFinite(v.checkedAt)))
+      return EMPTY_USAGE;
+    const state = v.state === null ? null : parseSubscriptionState(v.state);
+    if (v.state !== null && !state) return EMPTY_USAGE;
+    return {
+      state,
+      checkedAt: typeof v.checkedAt === "number" ? v.checkedAt : null,
+      stale: v.stale,
+      message: v.message
+    };
+  }
+  var writeUsage = (snapshot) => encodePreferenceJson(snapshot);
+
+  // src/preferences/usageRuntime.ts
+  var UsageRuntime = class {
+    constructor(preferences, http2, options = {}) {
+      this.preferences = preferences;
+      this.http = http2;
+      this.running = false;
+      this.identity = "";
+      this.nextAt = 0;
+      this.command = "";
+      var _a, _b;
+      this.now = (_a = options.now) != null ? _a : Date.now;
+      this.schedule = (_b = options.schedule) != null ? _b : ((f, d) => setTimeout(f, d));
+    }
+    start() {
+      void this.pollOnce().finally(() => this.again());
+    }
+    again() {
+      this.schedule(() => void this.pollOnce().finally(() => this.again()), 1500);
+    }
+    async pollOnce() {
+      const token = String(this.preferences.get("pluginToken") || ""), backend = String(this.preferences.get("backendApiUrl") || "");
+      const identity = `${backend}:${token}`, command = String(this.preferences.get("subscriptionUsageCommand") || "");
+      const changed = identity !== this.identity;
+      if (changed) {
+        this.identity = identity;
+        this.nextAt = 0;
+        this.preferences.set("subscriptionUsage", writeUsage(EMPTY_USAGE));
+        this.preferences.sync();
+      }
+      if (!token || this.running || !changed && command === this.command && this.now() < this.nextAt)
+        return;
+      this.command = command;
+      this.running = true;
+      try {
+        const url = validateBackendUrl(backend), timeout = Number(this.preferences.get("timeoutSeconds")) || 45, proxy = String(this.preferences.get("socks5ProxyUrl") || "");
+        const response = await this.http.get(
+          `${url}/api/subscription`,
+          { headers: { ...libraryHeaders(), Authorization: `Bearer ${token}` }, params: {}, data: {} },
+          proxy,
+          timeout
+        );
+        if (String(this.preferences.get("pluginToken") || "") !== token || String(this.preferences.get("backendApiUrl") || "") !== backend)
+          return;
+        let raw = response.data;
+        if (!isRecord2(raw)) raw = JSON.parse(response.text);
+        const state = isRecord2(raw) ? parseSubscriptionState(raw.data) : null;
+        if (response.statusCode !== 200 || !state)
+          throw new Error(
+            "Usage could not be refreshed. Previously shown usage may be out of date."
+          );
+        const previous = readUsage(
+          this.preferences.get("subscriptionUsage")
+        ).state;
+        if (previous && (state.accessVersion !== previous.accessVersion || state.usage.entries.used < previous.usage.entries.used || state.usage.audio.bytes < previous.usage.audio.bytes))
+          this.preferences.set(
+            "cloudSaveQueueCommand",
+            serializeCloudSaveQueueCommand({
+              id: `usage-${this.now().toString(36)}`,
+              type: "retry-paused",
+              issuedAt: this.now()
+            })
+          );
+        this.preferences.set(
+          "subscriptionUsage",
+          writeUsage({
+            state,
+            checkedAt: this.now(),
+            stale: false,
+            message: "Usage is shared across all devices."
+          })
+        );
+        this.nextAt = this.now() + 5 * 6e4;
+      } catch (error) {
+        if (String(this.preferences.get("pluginToken") || "") !== token || String(this.preferences.get("backendApiUrl") || "") !== backend)
+          return;
+        const previous = readUsage(this.preferences.get("subscriptionUsage"));
+        this.preferences.set(
+          "subscriptionUsage",
+          writeUsage({
+            ...previous,
+            stale: true,
+            message: error instanceof Error ? error.message : "Usage unavailable."
+          })
+        );
+        this.nextAt = this.now() + 6e4;
+      } finally {
+        this.preferences.sync();
+        this.running = false;
+      }
+    }
+  };
+
   // src/global.ts
   var http = new ProxyAwareHttpClient(iina.http, iina.file, iina.utils);
   try {
     iina.preferences.set("pluginDataPath", resolvePluginDataPath(iina.utils));
     iina.preferences.sync();
   } catch (error) {
-    iina.console.log(`Linegloss: could not resolve its data folder: ${error instanceof Error ? error.message : String(error)}`);
+    iina.console.log(
+      `Linegloss: could not resolve its data folder: ${error instanceof Error ? error.message : String(error)}`
+    );
   }
+  new UsageRuntime(iina.preferences, http).start();
   new AccountRuntime(iina.preferences, http).start();
   new PreferenceSyncRuntime(iina.preferences, http).start();
   new CloudSaveSyncRuntime(iina, http).start();

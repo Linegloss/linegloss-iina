@@ -1,6 +1,6 @@
 {
   "sourceRepository": "subtitles-mono",
-  "sourceCommit": "ac162aa81c8c50645e2c3cccbba080b41924e39d",
+  "sourceCommit": "cbbe092ef84007ba70af148acd0e49f47978c53b",
   "sourceDirty": false,
-  "pluginVersion": "0.9.0"
+  "pluginVersion": "0.10.0"
 }

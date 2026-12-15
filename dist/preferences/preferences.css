@@ -323,3 +323,7 @@ input[readonly] { color: var(--text-muted); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Reserve the complete usage area before IINA measures its settings view. */
+.usage-details { height: 240px; overflow: auto; }
+.usage-details p { margin: 0 0 8px; }

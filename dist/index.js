@@ -1,5 +1,13 @@
 "use strict";
 (() => {
+  // Info.json
+  var version = "0.10.0";
+
+  // src/network/libraryMetadata.ts
+  function libraryHeaders() {
+    return { "X-Linegloss-Client": "plugin", "X-Linegloss-Version": version };
+  }
+
   // src/shared/encoding.ts
   var URI_PREFIX = "uri-v1:";
   function decodePreferenceJson(value, allowRaw = false) {
@@ -24,6 +32,12 @@
   }
   function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+
+  // src/network/supportId.ts
+  function withSupportId(message, body) {
+    const id = isRecord(body.error) ? body.error.requestId : null;
+    return typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? `${message} (Request: ${id})` : message;
   }
 
   // src/llm/response.ts
@@ -61,52 +75,116 @@
   var PromptPreferencesChangedError = class extends Error {
   };
   var HostedLLMClient = class {
-    constructor(http) {
+    constructor(http, refreshUsage = () => void 0) {
       this.http = http;
+      this.refreshUsage = refreshUsage;
+      this.pending = /* @__PURE__ */ new Map();
+      this.sequence = 0;
     }
     async complete(_messages, preferences, request) {
       if (!preferences.pluginToken) {
-        throw new Error("Connect your library in Linegloss Settings to use the hosted model.");
+        throw new Error(
+          "Connect your library in Linegloss Settings to use the hosted model."
+        );
       }
-      if (!request) throw new Error("Sync your prompt settings and reopen the explanation panel.");
+      if (!request)
+        throw new Error(
+          "Sync your prompt settings and reopen the explanation panel."
+        );
+      const identity = JSON.stringify([
+        preferences.backendApiUrl,
+        preferences.pluginToken,
+        request.preferenceVersion,
+        request.compilerVersion,
+        request.context
+      ]);
+      const now = Date.now();
+      for (const [id, entry] of this.pending)
+        if (now - entry.createdAt >= 864e5) this.pending.delete(id);
+      if (this.pending.size >= 8 && !this.pending.has(identity))
+        this.pending.delete(this.pending.keys().next().value);
+      let operation = this.pending.get(identity);
+      if (!operation) {
+        operation = {
+          key: `explain-${now.toString(36)}-${(++this.sequence).toString(36)}-${Math.floor(Math.random() * Number.MAX_SAFE_INTEGER).toString(36)}`,
+          createdAt: now
+        };
+        this.pending.set(identity, operation);
+      }
       const response = await withTimeout(
-        this.http.post(`${preferences.backendApiUrl}/api/llm/explain`, {
-          headers: {
-            Authorization: `Bearer ${preferences.pluginToken}`,
-            "Content-Type": "application/json"
+        this.http.post(
+          `${preferences.backendApiUrl}/api/llm/explain`,
+          {
+            headers: {
+              ...libraryHeaders(),
+              Authorization: `Bearer ${preferences.pluginToken}`,
+              "Content-Type": "application/json",
+              "Idempotency-Key": operation.key
+            },
+            params: {},
+            data: {
+              preferenceVersion: request.preferenceVersion,
+              compilerVersion: request.compilerVersion,
+              context: request.context
+            }
           },
-          params: {},
-          data: { preferenceVersion: request.preferenceVersion, compilerVersion: request.compilerVersion, context: request.context }
-        }, preferences.socks5ProxyUrl, preferences.timeoutSeconds),
+          preferences.socks5ProxyUrl,
+          preferences.timeoutSeconds
+        ),
         preferences.timeoutSeconds,
-        `The hosted model didn't answer within ${preferences.timeoutSeconds} seconds. Try another hosted model in linegloss.com \u2192 Library \u2192 Settings \u2192 IINA plugin, then Sync now in plugin Settings.`
+        `The hosted model didn't answer within ${preferences.timeoutSeconds} seconds. Retry the explanation to retrieve this request's result without starting another generation.`
       );
+      this.refreshUsage();
       const body = readResponseBody(response);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         const error = isRecord(body.error) ? body.error : {};
-        if (error.code === "prompt_preferences_changed") throw new PromptPreferencesChangedError(hostedErrorMessage(response.statusCode, body));
-        throw new Error(hostedErrorMessage(response.statusCode, body));
+        if (error.code !== "request_in_progress" && response.statusCode !== 503 && response.statusCode !== 500)
+          this.pending.delete(identity);
+        if (error.code === "prompt_preferences_changed")
+          throw new PromptPreferencesChangedError(
+            withSupportId(hostedErrorMessage(response.statusCode, body), body)
+          );
+        throw new Error(withSupportId(hostedErrorMessage(response.statusCode, body), body));
       }
       const data = isRecord(body.data) ? body.data : {};
       const content = typeof data.content === "string" ? data.content.trim() : "";
-      if (!content) throw new Error("The hosted model returned an empty answer. Try again.");
+      if (!content)
+        throw new Error("The hosted model returned an empty answer. Try again.");
+      this.pending.delete(identity);
       const usage = isRecord(data.usage) ? data.usage : {};
-      const note = typeof usage.used === "number" && typeof usage.limit === "number" ? `${usage.used} of ${usage.limit} hosted answers used today` : "";
+      const note = typeof usage.used === "number" && typeof usage.limit === "number" ? typeof usage.resetsAt === "string" ? `${usage.used} of ${usage.limit} hosted answers used this month; resets ${new Date(usage.resetsAt).toLocaleString()}` : `${usage.used} of ${usage.limit} hosted answers used today` : "";
       return { content, note };
     }
   };
   function hostedErrorMessage(status, body) {
     const error = isRecord(body.error) ? body.error : {};
     const code = typeof error.code === "string" ? error.code : "";
-    if (code === "prompt_preferences_changed") return "Prompt settings changed. Sync now in plugin Settings, then choose Back and retry with the refreshed prompt.";
-    if (code === "prompt_upgrade_required" || status === 404) return "Update Linegloss and the library service to use the prompt settings.";
-    if (code === "hosted_llm_invalid_format") return "The model returned invalid explanation sections. Select fewer lines or increase hosted output tokens and try again.";
-    if (status === 401) return "Your plugin token has expired or was revoked. Create a new one on linegloss.com and paste it into Settings.";
-    if (status === 403) return "This plugin token can't use the hosted model. Create a new token on linegloss.com.";
-    if (status === 429 || code === "hosted_llm_quota") return "The hosted model reached today's limit. It resets at midnight UTC, or you can use your own API key.";
-    if (status === 413) return "The selected lines are too long for the hosted model. Select fewer lines.";
-    if (code === "hosted_llm_incomplete") return "The answer reached the output limit. Increase Hosted model output tokens on linegloss.com \u2192 Library \u2192 Settings \u2192 IINA plugin, then Sync now; or select fewer lines and try again.";
-    if (status === 502 || code === "hosted_llm_unavailable") return "The hosted model is unavailable right now or took too long. Try again, or choose another hosted model on linegloss.com and Sync now in plugin Settings.";
+    if (code === "prompt_preferences_changed")
+      return "Prompt settings changed. Sync now in plugin Settings, then choose Back and retry with the refreshed prompt.";
+    if (code === "prompt_upgrade_required" || status === 404)
+      return "Update Linegloss and the library service to use the prompt settings.";
+    if (code === "hosted_llm_invalid_format")
+      return "The model returned invalid explanation sections. Select fewer lines or increase hosted output tokens and try again.";
+    if (code === "hosted_monthly_limit")
+      return typeof error.message === "string" ? error.message : "Your monthly AI allowance is used. Wait for its reset, manage your plan or use your own API key.";
+    if (code === "request_in_progress")
+      return "The earlier explanation is still running. Retry shortly to retrieve it without another charge.";
+    if (code === "request_result_expired")
+      return "The earlier answer is no longer cached. A new generation will use another included call.";
+    if (code === "hosted_rate_limit")
+      return "Several explanations are already in progress. Wait a moment, then retry.";
+    if (status === 401)
+      return "Your plugin token has expired or was revoked. Create a new one on linegloss.com and paste it into Settings.";
+    if (status === 403)
+      return "This plugin token can't use the hosted model. Create a new token on linegloss.com.";
+    if (status === 429 || code === "hosted_llm_quota")
+      return "The hosted model reached today's limit. It resets at midnight UTC, or you can use your own API key.";
+    if (status === 413)
+      return "The selected lines are too long for the hosted model. Select fewer lines.";
+    if (code === "hosted_llm_incomplete")
+      return "The answer reached the output limit. Increase Hosted model output tokens on linegloss.com \u2192 Library \u2192 Settings \u2192 IINA plugin, then Sync now; or select fewer lines and try again.";
+    if (status === 502 || code === "hosted_llm_unavailable")
+      return "The hosted model is unavailable right now or took too long. Try again, or choose another hosted model on linegloss.com and Sync now in plugin Settings.";
     const message = typeof error.message === "string" ? shortenProviderMessage(error.message) : "";
     return message ? `The hosted model failed (${status}): ${message}` : `The hosted model failed (${status}).`;
   }
@@ -147,9 +225,9 @@
       cues: []
     };
   }
-  function buildSubtitleWindowFromSrt(text, options) {
+  function buildSubtitleWindowFromSrt(text2, options) {
     var _a, _b, _c, _d, _e, _f, _g, _h;
-    const parsedCues = parseSrt(text);
+    const parsedCues = parseSrt(text2);
     if (parsedCues.length === 0) {
       return errorSubtitleWindow(options.sourcePath, "No valid SRT cues were found in this file.");
     }
@@ -189,8 +267,8 @@
   function formatCueRange(cue) {
     return `${formatSeconds(cue.startSeconds)} - ${formatSeconds(cue.endSeconds)}`;
   }
-  function parseSrt(text) {
-    const normalized = text.replace(/^\uFEFF/, "").replace(/\r/g, "").trim();
+  function parseSrt(text2) {
+    const normalized = text2.replace(/^\uFEFF/, "").replace(/\r/g, "").trim();
     if (!normalized) {
       return [];
     }
@@ -419,8 +497,8 @@
   }));
   var PROMPT_REVISIONS = BUILTIN_PROMPTS;
   var builtinKey = (p) => `${p.slug}@${p.version}`;
-  function findBuiltin(slug, version) {
-    const p = PROMPT_REVISIONS.find((t) => t.slug === slug && t.version === version);
+  function findBuiltin(slug, version2) {
+    const p = PROMPT_REVISIONS.find((t) => t.slug === slug && t.version === version2);
     if (!p) throw new PromptValidationError("This prompt version is not supported. Update Linegloss.");
     return p;
   }
@@ -469,9 +547,9 @@
       if (typeof section.kind !== "string" || !allowedKinds.has(section.kind)) return null;
       if (typeof section.title !== "string" || typeof section.text !== "string") return null;
       const title = section.title.trim();
-      const text = section.text.trim();
-      if (!title || title.length > 120 || !text || text.length > 1e4) return null;
-      sections.push({ kind: section.kind, title, text });
+      const text2 = section.text.trim();
+      if (!title || title.length > 120 || !text2 || text2.length > 1e4) return null;
+      sections.push({ kind: section.kind, title, text: text2 });
     }
     return sections;
   }
@@ -491,8 +569,8 @@
   }
 
   // ../../../shared/prompts/compile.ts
-  function validateGuidance(text, preset) {
-    const guidance = boundedText(text, "Content guidance", GUIDANCE_LIMIT, true);
+  function validateGuidance(text2, preset) {
+    const guidance = boundedText(text2, "Content guidance", GUIDANCE_LIMIT, true);
     const allowed = /* @__PURE__ */ new Set(["preferredLanguage", ...preset.placeholders.map((p) => p.key)]);
     const remainder = guidance.replace(/\{\{([A-Za-z][A-Za-z0-9]*)\}\}/g, (token, key, offset) => {
       if (!allowed.has(key)) throw new PromptValidationError(`Unknown variable ${token} at character ${offset + 1}.`);
@@ -934,17 +1012,22 @@
     updatedAt: null
   };
   function parseCloudSaveManifest(value) {
-    if (!isRecord3(value) || value.schemaVersion !== 1 || !isRecord3(value.explanation)) return null;
-    if (!isSafeId(value.jobId) || typeof value.createdAt !== "string" || !isHttpUrl(value.backendApiUrl) || !isSafeId(value.accountUserId) || value.step !== "pending-explanation" && value.step !== "pending-audio" && value.step !== "failed" || typeof value.explanationId !== "string" || value.explanationId.length > 80 || !isNonNegativeInteger(value.attempts) || typeof value.nextAttemptAt !== "number" || !Number.isFinite(value.nextAttemptAt) || typeof value.lastError !== "string" || value.lastError.length > 500) return null;
+    if (!isRecord3(value) || value.schemaVersion !== 1 || !isRecord3(value.explanation))
+      return null;
+    if (!isSafeId(value.jobId) || typeof value.createdAt !== "string" || !isHttpUrl(value.backendApiUrl) || !isSafeId(value.accountUserId) || value.step !== "pending-explanation" && value.step !== "pending-audio" && value.step !== "failed" || typeof value.explanationId !== "string" || value.explanationId.length > 80 || !isNonNegativeInteger(value.attempts) || typeof value.nextAttemptAt !== "number" || !Number.isFinite(value.nextAttemptAt) || typeof value.lastError !== "string" || value.lastError.length > 500)
+      return null;
     const explanation = value.explanation;
-    if (!isBoundedString(explanation.subtitle, 1e4) || !isBoundedString(explanation.explanation, 5e4) || explanation.timestamp !== null && (typeof explanation.timestamp !== "number" || !Number.isFinite(explanation.timestamp) || explanation.timestamp < 0) || typeof explanation.mediaTitle !== "string" || explanation.mediaTitle.length > 512 || explanation.promptTemplateSlug !== null && !isBoundedString(explanation.promptTemplateSlug, 80) || explanation.promptTemplateVersion !== null && !isPositiveInteger(explanation.promptTemplateVersion) || !isBoundedString(explanation.responseContract, 80)) return null;
+    if (!isBoundedString(explanation.subtitle, 1e4) || !isBoundedString(explanation.explanation, 5e4) || explanation.timestamp !== null && (typeof explanation.timestamp !== "number" || !Number.isFinite(explanation.timestamp) || explanation.timestamp < 0) || typeof explanation.mediaTitle !== "string" || explanation.mediaTitle.length > 512 || explanation.promptTemplateSlug !== null && !isBoundedString(explanation.promptTemplateSlug, 80) || explanation.promptTemplateVersion !== null && !isPositiveInteger(explanation.promptTemplateVersion) || !isBoundedString(explanation.responseContract, 80))
+      return null;
     let prompt;
     try {
-      if (explanation.prompt !== void 0) prompt = readProvenance(explanation.prompt);
+      if (explanation.prompt !== void 0)
+        prompt = readProvenance(explanation.prompt);
     } catch (e) {
       return null;
     }
-    if (prompt ? prompt.slug !== explanation.promptTemplateSlug || prompt.version !== explanation.promptTemplateVersion || prompt.responseContract !== explanation.responseContract : !explanation.promptTemplateSlug || !explanation.promptTemplateVersion) return null;
+    if (prompt ? prompt.slug !== explanation.promptTemplateSlug || prompt.version !== explanation.promptTemplateVersion || prompt.responseContract !== explanation.responseContract : !explanation.promptTemplateSlug || !explanation.promptTemplateVersion)
+      return null;
     const audio = readAudio(value.audio);
     if (value.audio !== null && !audio) return null;
     return {
@@ -974,7 +1057,8 @@
   function parseCloudSaveQueueStatus(value) {
     const parsed = decodePreferenceJson(value);
     if (!isRecord3(parsed)) return DEFAULT_CLOUD_SAVE_QUEUE_STATUS;
-    if (parsed.state !== "idle" && parsed.state !== "syncing" && parsed.state !== "waiting" && parsed.state !== "error" || !isNonNegativeInteger(parsed.pendingCount) || !isNonNegativeInteger(parsed.failedCount) || typeof parsed.message !== "string" || parsed.message.length > 500 || parsed.updatedAt !== null && (typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt))) return DEFAULT_CLOUD_SAVE_QUEUE_STATUS;
+    if (parsed.state !== "idle" && parsed.state !== "syncing" && parsed.state !== "waiting" && parsed.state !== "error" || !isNonNegativeInteger(parsed.pendingCount) || !isNonNegativeInteger(parsed.failedCount) || typeof parsed.message !== "string" || parsed.message.length > 500 || parsed.updatedAt !== null && (typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt)))
+      return DEFAULT_CLOUD_SAVE_QUEUE_STATUS;
     return {
       state: parsed.state,
       pendingCount: parsed.pendingCount,
@@ -986,7 +1070,8 @@
   function readAudio(value) {
     if (value === null) return null;
     if (!isRecord3(value)) return null;
-    if (value.fileName !== "audio.m4a" || value.contentType !== "audio/mp4" || !isPositiveInteger(value.byteSize) || value.byteSize > 1024 * 1024 || !isNonNegativeInteger(value.startMs) || !isPositiveInteger(value.endMs) || !isPositiveInteger(value.durationMs) || value.endMs <= value.startMs || value.durationMs !== value.endMs - value.startMs || value.durationMs > 3e4 || typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256)) return null;
+    if (value.fileName !== "audio.m4a" || value.contentType !== "audio/mp4" || !isPositiveInteger(value.byteSize) || value.byteSize > 1024 * 1024 || !isNonNegativeInteger(value.startMs) || !isPositiveInteger(value.endMs) || !isPositiveInteger(value.durationMs) || value.endMs <= value.startMs || value.durationMs !== value.endMs - value.startMs || value.durationMs > 3e4 || typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256))
+      return null;
     return {
       fileName: "audio.m4a",
       contentType: "audio/mp4",
@@ -1079,14 +1164,186 @@
     return null;
   }
 
+  // ../../../shared/subscriptions/features.ts
+  var FEATURES = {
+    "library.sync": { kind: "boolean", label: "Lines and notes sync", unit: null },
+    "library.max_entries": { kind: "integer", label: "Saved lines", unit: "entries" },
+    "learning.sync": { kind: "boolean", label: "Learning-record sync", unit: null },
+    "appearance.custom_colors": { kind: "boolean", label: "Custom app colors", unit: null },
+    "ai.hosted.monthly_calls": { kind: "integer", label: "Monthly hosted AI", unit: "calls" },
+    "audio.max_clips": { kind: "integer", label: "Audio clips", unit: "clips" },
+    "audio.max_clip_bytes": { kind: "integer", label: "Maximum clip size", unit: "bytes" },
+    "audio.max_bytes": { kind: "integer", label: "Audio storage", unit: "bytes" }
+  };
+
+  // ../../../shared/subscriptions/catalog.ts
+  var MAX_CLIP_BYTES = 1024 * 1024;
+  function benefits(entries, learning, calls, customColors) {
+    return Object.freeze({
+      "library.sync": true,
+      "library.max_entries": entries,
+      "learning.sync": learning,
+      "appearance.custom_colors": customColors,
+      "ai.hosted.monthly_calls": calls,
+      "audio.max_clips": entries,
+      "audio.max_clip_bytes": MAX_CLIP_BYTES,
+      "audio.max_bytes": entries * MAX_CLIP_BYTES
+    });
+  }
+  var PLANS = Object.freeze([
+    Object.freeze({
+      ref: "free@1",
+      key: "free",
+      revision: 1,
+      displayName: "Free",
+      priority: 0,
+      grants: benefits(200, false, 100, false)
+    }),
+    Object.freeze({
+      ref: "plus@1",
+      key: "plus",
+      revision: 1,
+      displayName: "Plus",
+      priority: 10,
+      grants: benefits(1500, true, 100, true)
+    }),
+    Object.freeze({
+      ref: "pro@1",
+      key: "pro",
+      revision: 1,
+      displayName: "Pro",
+      priority: 20,
+      grants: benefits(1500, true, 1e3, true)
+    })
+  ]);
+  var PRODUCTS = Object.freeze([]);
+  function validateCatalog(plans, products) {
+    const refs = /* @__PURE__ */ new Set(), mappings = /* @__PURE__ */ new Set(), providerIds = /* @__PURE__ */ new Set();
+    for (const plan of plans) {
+      if (!plan.ref || refs.has(plan.ref) || !Number.isSafeInteger(plan.revision) || plan.revision < 1 || !Number.isSafeInteger(plan.priority))
+        throw new Error("Invalid subscription plan");
+      refs.add(plan.ref);
+      for (const [key, descriptor] of Object.entries(FEATURES)) {
+        const value = plan.grants[key];
+        if (descriptor.kind === "boolean" ? typeof value !== "boolean" : typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+          throw new Error("Invalid plan benefit");
+      }
+      if (plan.grants["audio.max_clips"] !== plan.grants["library.max_entries"] || plan.grants["audio.max_bytes"] !== Number(plan.grants["audio.max_clips"]) * MAX_CLIP_BYTES || plan.grants["audio.max_clip_bytes"] !== MAX_CLIP_BYTES)
+        throw new Error("Audio benefits must match saved entries");
+    }
+    if (!refs.has("free@1")) throw new Error("Missing free fallback");
+    for (const product of products) {
+      const identity = JSON.stringify([
+        product.environment,
+        product.store,
+        product.productId,
+        product.basePlanId
+      ]);
+      if (!refs.has(product.planRef) || product.planRef === "free@1" || !product.productId || mappings.has(identity))
+        throw new Error("Invalid product mapping");
+      if (product.providerProductId) {
+        const providerIdentity = JSON.stringify([
+          product.environment,
+          product.providerProductId
+        ]);
+        if (providerIds.has(providerIdentity))
+          throw new Error("Ambiguous provider product mapping");
+        providerIds.add(providerIdentity);
+      }
+      mappings.add(identity);
+    }
+  }
+  validateCatalog(PLANS, PRODUCTS);
+
+  // ../../../shared/subscriptions/read.ts
+  var object = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+  var integer = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  var text = (v) => typeof v === "string" && v.length <= 255;
+  var date = (v) => text(v) && Number.isFinite(Date.parse(v));
+  function assertState(v) {
+    if (!object(v) || v.schemaVersion !== 1 || !text(v.catalogVersion) || !date(v.serverTime) || !integer(v.accessVersion) || !["preview", "active"].includes(String(v.mode)) || typeof v.enforcementEnabled !== "boolean" || typeof v.purchasesEnabled !== "boolean" || !object(v.plan) || !object(v.grants) || !object(v.usage) || !object(v.billing))
+      throw new Error("Invalid subscription state");
+    if (!text(v.plan.key) || !text(v.plan.ref) || !text(v.plan.displayName) || !integer(v.plan.priority) || !integer(v.plan.revision) || !object(v.plan.grants))
+      throw new Error("Invalid subscription plan");
+    for (const grants of [v.grants, v.plan.grants]) {
+      if (Object.keys(grants).length > 100 || Object.values(grants).some((x) => typeof x !== "boolean" && !integer(x)))
+        throw new Error("Invalid subscription grants");
+    }
+    const { entries, audio, hosted, legacyHostedToday } = v.usage;
+    if (!object(entries) || !integer(entries.used) || !integer(entries.limit) || typeof entries.overLimit !== "boolean" || !object(audio) || !integer(audio.clips) || !integer(audio.clipLimit) || !integer(audio.bytes) || !integer(audio.byteLimit) || !object(hosted) || !integer(hosted.used) || !integer(hosted.reserved) || !integer(hosted.limit) || !integer(hosted.remaining) || !date(hosted.periodStart) || !date(hosted.resetsAt) || typeof hosted.meteringActive !== "boolean" || !object(legacyHostedToday) || !integer(legacyHostedToday.observed) || !integer(legacyHostedToday.limit) || !date(legacyHostedToday.resetsAt))
+      throw new Error("Invalid subscription usage");
+    const b = v.billing;
+    if (!text(b.status) || typeof b.verificationPending !== "boolean" || typeof b.paymentPending !== "boolean" || !Array.isArray(b.stores) || b.stores.length > 10 || b.stores.some((x) => !["app_store", "play_store"].includes(String(x))) || !Array.isArray(b.managementActions) || b.managementActions.length > 10)
+      throw new Error("Invalid subscription billing");
+    for (const d of [b.accessUntil, b.renewsAt, b.verifiedAt])
+      if (d !== null && !date(d)) throw new Error("Invalid subscription date");
+    for (const a of b.managementActions)
+      if (!object(a) || !["app_store", "play_store"].includes(String(a.store)) || ![
+        "https://apps.apple.com/account/subscriptions",
+        "https://play.google.com/store/account/subscriptions"
+      ].includes(String(a.url)))
+        throw new Error("Invalid store link");
+    if (b.pendingChange !== null && (!object(b.pendingChange) || !text(b.pendingChange.planRef) || !text(b.pendingChange.displayName) || b.pendingChange.effectiveAt !== null && !date(b.pendingChange.effectiveAt)))
+      throw new Error("Invalid pending plan");
+  }
+  function parseSubscriptionState(value) {
+    try {
+      assertState(value);
+      return value;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // src/preferences/usage.ts
+  var EMPTY_USAGE = {
+    state: null,
+    checkedAt: null,
+    stale: true,
+    message: "Connect your account to view usage."
+  };
+  function readUsage(value) {
+    const v = decodePreferenceJson(value);
+    if (!isRecord(v) || typeof v.stale !== "boolean" || typeof v.message !== "string" || v.message.length > 500 || v.checkedAt !== null && (typeof v.checkedAt !== "number" || !Number.isFinite(v.checkedAt)))
+      return EMPTY_USAGE;
+    const state = v.state === null ? null : parseSubscriptionState(v.state);
+    if (v.state !== null && !state) return EMPTY_USAGE;
+    return {
+      state,
+      checkedAt: typeof v.checkedAt === "number" ? v.checkedAt : null,
+      stale: v.stale,
+      message: v.message
+    };
+  }
+
   // src/preferences/defaults.ts
   var PRODUCTION_BACKEND_API_URL = "https://api.linegloss.com";
   var PROVIDERS = {
-    openai: { id: "openai", label: "OpenAI", endpointUrl: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini", keyRequired: true },
-    deepseek: { id: "deepseek", label: "DeepSeek", endpointUrl: "https://api.deepseek.com/chat/completions", model: "deepseek-chat", keyRequired: true },
-    custom: { id: "custom", label: "OpenAI-compatible", endpointUrl: "http://127.0.0.1:11434/v1/chat/completions", model: "llama3.1", keyRequired: false }
+    openai: {
+      id: "openai",
+      label: "OpenAI",
+      endpointUrl: "https://api.openai.com/v1/chat/completions",
+      model: "gpt-4o-mini",
+      keyRequired: true
+    },
+    deepseek: {
+      id: "deepseek",
+      label: "DeepSeek",
+      endpointUrl: "https://api.deepseek.com/chat/completions",
+      model: "deepseek-chat",
+      keyRequired: true
+    },
+    custom: {
+      id: "custom",
+      label: "OpenAI-compatible",
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "llama3.1",
+      keyRequired: false
+    }
   };
   var DEFAULT_PREFERENCES = {
+    subscriptionUsage: EMPTY_USAGE,
+    subscriptionUsageCommand: "",
     backendApiUrl: PRODUCTION_BACKEND_API_URL,
     socks5ProxyUrl: "",
     timeoutSeconds: 45,
@@ -1119,9 +1376,21 @@
     const llmProvider = normalizeProvider(raw.llmProvider);
     const preset = PROVIDERS[llmProvider];
     return {
-      backendApiUrl: normalizeString(raw.backendApiUrl, DEFAULT_PREFERENCES.backendApiUrl).replace(/\/+$/, ""),
+      subscriptionUsage: readUsage(raw.subscriptionUsage),
+      subscriptionUsageCommand: normalizeOptionalString(
+        raw.subscriptionUsageCommand
+      ),
+      backendApiUrl: normalizeString(
+        raw.backendApiUrl,
+        DEFAULT_PREFERENCES.backendApiUrl
+      ).replace(/\/+$/, ""),
       socks5ProxyUrl: normalizeOptionalProxy(raw.socks5ProxyUrl),
-      timeoutSeconds: clampNumber(raw.timeoutSeconds, 5, 180, DEFAULT_PREFERENCES.timeoutSeconds),
+      timeoutSeconds: clampNumber(
+        raw.timeoutSeconds,
+        5,
+        180,
+        DEFAULT_PREFERENCES.timeoutSeconds
+      ),
       pluginToken: normalizeOptionalString(raw.pluginToken),
       accountUserId: normalizeOptionalString(raw.accountUserId),
       accountEmail: normalizeOptionalString(raw.accountEmail),
@@ -1131,13 +1400,20 @@
       llmEndpointUrl: normalizeString(raw.llmEndpointUrl, preset.endpointUrl),
       llmModel: normalizeString(raw.llmModel, preset.model),
       llmApiKey: normalizeOptionalString(raw.llmApiKey),
-      llmTemperature: clampNumber(raw.llmTemperature, 0, 2, DEFAULT_PREFERENCES.llmTemperature),
+      llmTemperature: clampNumber(
+        raw.llmTemperature,
+        0,
+        2,
+        DEFAULT_PREFERENCES.llmTemperature
+      ),
       paletteShortcut: normalizeShortcut(raw.paletteShortcut),
       ffmpegPath: normalizeOptionalString(raw.ffmpegPath),
       pluginDataPath: normalizeOptionalString(raw.pluginDataPath),
       cloudSaveQueueStatus: parseCloudSaveQueueStatus(raw.cloudSaveQueueStatus),
       remotePreferenceBundle: (_a = parseRemotePreferenceBundle(raw.remotePreferenceBundle)) != null ? _a : DEFAULT_REMOTE_PREFERENCE_BUNDLE,
-      remotePreferenceSyncStatus: parseRemoteSyncStatus(raw.remotePreferenceSyncStatus)
+      remotePreferenceSyncStatus: parseRemoteSyncStatus(
+        raw.remotePreferenceSyncStatus
+      )
     };
   }
   function normalizeOptionalString(value) {
@@ -1767,11 +2043,11 @@ exec ${command}
         return unsupportedSubtitleWindow(path);
       }
       try {
-        const text = this.api.file.read(path, {});
-        if (!text) {
+        const text2 = this.api.file.read(path, {});
+        if (!text2) {
           return errorSubtitleWindow(path, `${this.basename(path)} is empty or couldn't be read.`);
         }
-        return buildSubtitleWindowFromSrt(text, {
+        return buildSubtitleWindowFromSrt(text2, {
           sourcePath: path,
           sourceLabel: this.basename(path),
           subtitle,
@@ -1916,22 +2192,22 @@ ${STATUS_MARKER}`;
     if (markerIndex < 0) {
       throw new Error("HTTP request returned an unreadable response.");
     }
-    const text = stdout.slice(0, markerIndex);
+    const text2 = stdout.slice(0, markerIndex);
     const rawStatus = stdout.slice(markerIndex + marker.length).trim();
     const statusCode = Number(rawStatus);
     if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) {
       throw new Error("HTTP request returned an invalid HTTP status.");
     }
     let data = null;
-    if (text) {
+    if (text2) {
       try {
-        data = JSON.parse(text);
+        data = JSON.parse(text2);
       } catch (_error) {
         data = null;
       }
     }
     return {
-      text,
+      text: text2,
       data,
       statusCode,
       reason: httpReason(statusCode)
@@ -2141,7 +2417,10 @@ ${STATUS_MARKER}`;
       const http = new ProxyAwareHttpClient(api.http, api.file, api.utils);
       this.host = (_a = dependencies.host) != null ? _a : new IinaHostAdapter(api);
       this.overlay = (_b = dependencies.overlay) != null ? _b : new IinaOverlayController(api.overlay);
-      this.hosted = (_c = dependencies.hosted) != null ? _c : new HostedLLMClient(http);
+      this.hosted = (_c = dependencies.hosted) != null ? _c : new HostedLLMClient(http, () => {
+        api.preferences.set("subscriptionUsageCommand", String(Date.now()));
+        api.preferences.sync();
+      });
       this.ownKey = (_d = dependencies.ownKey) != null ? _d : new OpenAICompatibleClient(http);
       this.schedule = (_e = dependencies.schedule) != null ? _e : ((callback, delayMs) => setTimeout(callback, delayMs));
       this.intentRouter = new OverlayIntentRouter(
@@ -2177,7 +2456,10 @@ ${STATUS_MARKER}`;
     open() {
       if (this.session) return;
       const context = this.host.pauseForPalette();
-      const audio = this.readAudio(context, context.preferences.remotePreferenceBundle.preferences.clipAudioByDefault);
+      const audio = this.readAudio(
+        context,
+        context.preferences.remotePreferenceBundle.preferences.clipAudioByDefault
+      );
       this.session = {
         phase: "compose",
         context,
@@ -2198,7 +2480,9 @@ ${STATUS_MARKER}`;
         this.session = null;
         this.host.resumeAfterPalette(context);
         this.host.notify("Linegloss couldn't open its panel");
-        this.host.log(`Linegloss: the panel failed to open: ${errorMessage3(error)}`);
+        this.host.log(
+          `Linegloss: the panel failed to open: ${errorMessage3(error)}`
+        );
       }
     }
     close() {
@@ -2209,7 +2493,9 @@ ${STATUS_MARKER}`;
       try {
         this.overlay.hide();
       } catch (error) {
-        this.host.log(`Linegloss: the panel failed to hide: ${errorMessage3(error)}`);
+        this.host.log(
+          `Linegloss: the panel failed to hide: ${errorMessage3(error)}`
+        );
       }
       if (session) this.host.resumeAfterPalette(session.context);
     }
@@ -2273,7 +2559,15 @@ ${STATUS_MARKER}`;
         this.render();
         return;
       }
-      const context = { ...session.context, preferences: { ...session.context.preferences, remotePreferenceBundle: JSON.parse(JSON.stringify(session.context.preferences.remotePreferenceBundle)) } };
+      const context = {
+        ...session.context,
+        preferences: {
+          ...session.context.preferences,
+          remotePreferenceBundle: JSON.parse(
+            JSON.stringify(session.context.preferences.remotePreferenceBundle)
+          )
+        }
+      };
       session.context = context;
       const readiness = modelReadiness(context.preferences);
       const client = readiness.mode === "hosted" ? this.hosted : this.ownKey;
@@ -2282,17 +2576,29 @@ ${STATUS_MARKER}`;
       this.render();
       try {
         const request = buildExplanationRequest(context);
-        const completion = await client.complete(request.messages, context.preferences, request);
+        const completion = await client.complete(
+          request.messages,
+          context.preferences,
+          request
+        );
         if (this.session !== session || run !== this.runSerial) return;
-        session.result = buildExplanationResult(context, completion.content, readiness.label);
+        session.result = buildExplanationResult(
+          context,
+          completion.content,
+          readiness.label
+        );
         session.note = completion.note;
         session.save = this.initialSave(context);
         session.jobId = "";
         session.phase = "result";
       } catch (error) {
         if (this.session !== session || run !== this.runSerial) return;
-        if (error instanceof PromptPreferencesChangedError) (_b = (_a = this.host).requestPreferenceSync) == null ? void 0 : _b.call(_a);
-        session.error = { title: "Couldn't explain these lines", message: errorMessage3(error) };
+        if (error instanceof PromptPreferencesChangedError)
+          (_b = (_a = this.host).requestPreferenceSync) == null ? void 0 : _b.call(_a);
+        session.error = {
+          title: "Couldn't explain these lines",
+          message: errorMessage3(error)
+        };
         session.phase = "error";
         this.host.log(`Linegloss: explanation failed: ${errorMessage3(error)}`);
       }
@@ -2300,10 +2606,14 @@ ${STATUS_MARKER}`;
     }
     back() {
       const session = this.session;
-      if (!session || session.phase !== "result" && session.phase !== "error" && session.phase !== "explaining") return;
+      if (!session || session.phase !== "result" && session.phase !== "error" && session.phase !== "explaining")
+        return;
       this.runSerial += 1;
       this.saving = false;
-      session.context = { ...session.context, preferences: this.host.captureContext().preferences };
+      session.context = {
+        ...session.context,
+        preferences: this.host.captureContext().preferences
+      };
       session.phase = "compose";
       session.result = null;
       session.jobId = "";
@@ -2313,13 +2623,18 @@ ${STATUS_MARKER}`;
     }
     async save() {
       const session = this.session;
-      if (!session || session.phase !== "result" || !session.result || !session.save.canSave || this.saving) return;
+      if (!session || session.phase !== "result" || !session.result || !session.save.canSave || this.saving)
+        return;
       this.saving = true;
       const run = this.runSerial;
       session.save = { status: "saving", canSave: false, message: "" };
       this.render();
       try {
-        const jobId = await this.host.saveExplanation(session.context, session.result, session.audio.checked);
+        const jobId = await this.host.saveExplanation(
+          session.context,
+          session.result,
+          session.audio.checked
+        );
         if (this.session !== session || run !== this.runSerial) return;
         session.jobId = jobId;
         session.save = { status: "local", canSave: false, message: "" };
@@ -2327,7 +2642,11 @@ ${STATUS_MARKER}`;
         this.watchJob(session, run);
       } catch (error) {
         if (this.session !== session || run !== this.runSerial) return;
-        session.save = { status: "unsaved", canSave: true, message: errorMessage3(error) };
+        session.save = {
+          status: "unsaved",
+          canSave: true,
+          message: errorMessage3(error)
+        };
         this.host.log(`Linegloss: save failed: ${errorMessage3(error)}`);
         this.render();
       } finally {
@@ -2337,7 +2656,8 @@ ${STATUS_MARKER}`;
     /** Follows a committed job until the global runtime finishes it or it stops on a failure. */
     watchJob(session, run) {
       this.schedule(() => {
-        if (this.session !== session || run !== this.runSerial || !session.jobId) return;
+        if (this.session !== session || run !== this.runSerial || !session.jobId)
+          return;
         const state = this.host.cloudSaveJobState(session.jobId);
         const status = state === "done" ? "synced" : state === "failed" ? "paused" : "local";
         if (status !== session.save.status) {
@@ -2363,20 +2683,28 @@ ${STATUS_MARKER}`;
       if (!session || session.phase !== "compose") return;
       const path = this.host.chooseSubtitleFile();
       if (!path) return;
-      session.context.subtitle.window = this.host.readSubtitleWindowFromPath(path, session.context);
+      session.context.subtitle.window = this.host.readSubtitleWindowFromPath(
+        path,
+        session.context
+      );
       session.audio = this.readAudio(session.context, session.audio.checked);
       this.render();
     }
     setClipAudio(enabled) {
       const session = this.session;
-      if (!session || session.phase !== "compose" && session.phase !== "result") return;
+      if (!session || session.phase !== "compose" && session.phase !== "result")
+        return;
       if (session.phase === "result" && session.save.status !== "unsaved") return;
       session.audio = this.readAudio(session.context, enabled);
       this.render();
     }
     readAudio(context, wanted) {
       const availability = this.host.audioClipAvailability(context);
-      return { checked: availability.available && wanted, enabled: availability.available, message: availability.message };
+      return {
+        checked: availability.available && wanted,
+        enabled: availability.available,
+        message: availability.message
+      };
     }
     initialSave(context) {
       return libraryReadiness(context.preferences).connected ? { status: "unsaved", canSave: true, message: "" } : { status: "unavailable", canSave: false, message: "" };
@@ -2386,7 +2714,9 @@ ${STATUS_MARKER}`;
       try {
         this.overlay.update(this.view());
       } catch (error) {
-        this.host.log(`Linegloss: the panel failed to update: ${errorMessage3(error)}`);
+        this.host.log(
+          `Linegloss: the panel failed to update: ${errorMessage3(error)}`
+        );
       }
     }
     view() {
@@ -2396,7 +2726,11 @@ ${STATUS_MARKER}`;
         case "compose":
           return buildComposeView(session.context, session.audio);
         case "explaining":
-          return { mode: "explaining", header, sourceText: subtitleSourceText(session.context) };
+          return {
+            mode: "explaining",
+            header,
+            sourceText: subtitleSourceText(session.context)
+          };
         case "result": {
           const result = session.result;
           const locked = session.save.status !== "unsaved";
